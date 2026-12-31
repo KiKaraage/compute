@@ -3,6 +3,10 @@ name: build-generic-blood
 on:
   workflow_dispatch:
     inputs:
+      blood_repo:
+        description: "Blood repository owner/name"
+        required: false
+        default: "anomalyco/blood"
       blood_ref:
         description: "Blood git ref (branch, tag, or commit)"
         required: false
@@ -42,7 +46,7 @@ jobs:
       - name: Checkout Blood
         uses: actions/checkout@v4
         with:
-          repository: anomalyco/blood
+          repository: ${{ inputs.blood_repo || 'anomalyco/blood' }}
           ref: ${{ inputs.blood_ref }}
           path: blood
 
@@ -115,6 +119,7 @@ jobs:
           cp -a "$RUNNER_TEMP/std-store/." "$stage/std-store/"
           cp blood/LICENSE blood/UNICODE-LICENSE.txt blood/THIRD-PARTY-NOTICES.md "$stage/"
           {
+            echo "blood_repo=${{ inputs.blood_repo || 'anomalyco/blood' }}"
             echo "blood_ref=${{ inputs.blood_ref }}"
             echo "commit=$(git -C blood rev-parse HEAD)"
             echo "cpu=${{ inputs.cpu }}"
