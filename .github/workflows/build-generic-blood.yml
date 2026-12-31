@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           export BLOOD_SEED_DIR="$RUNNER_TEMP/seed"
-          sh .github/release/seed.sh linux-x86_64
+          bash .github/release/seed.sh linux-x86_64
           "$BLOOD_SEED_DIR/blood" --version
 
       - name: Stage bootstrap workspace
