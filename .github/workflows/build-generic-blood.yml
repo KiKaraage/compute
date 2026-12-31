@@ -1,0 +1,135 @@
+name: build-generic-blood
+
+on:
+  workflow_dispatch:
+    inputs:
+      blood_ref:
+        description: "Blood git ref (branch, tag, or commit)"
+        required: false
+        default: "dev"
+      cpu:
+        description: "BLOOD_CPU value (generic = SSE2 baseline, runs on any x86-64)"
+        required: false
+        default: "generic"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BLOOD_CPU: ${{ inputs.cpu }}
+      BLOOD_STD_STORE: "0"
+      BLOOD_OBJ_CACHE: "0"
+      BLOOD_JOBS: "2"
+      SOURCE_DATE_EPOCH: "0"
+    steps:
+      - name: Install clang 23 and tools
+        run: |
+          set -euo pipefail
+          sudo install -d -m 0755 /usr/share/keyrings
+          curl -fsSL --proto '=https' --proto-redir '=https' https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" |
+            sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends clang-23 lld-23 jq curl
+          clang-23 --version | head -1
+          sudo ln -sf /usr/bin/clang-23 /usr/bin/clang
+
+      - name: Checkout Blood
+        uses: actions/checkout@v4
+        with:
+          repository: anomalyco/blood
+          ref: ${{ inputs.blood_ref }}
+          path: blood
+
+      - name: Fetch pinned seed
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          export BLOOD_SEED_DIR="$RUNNER_TEMP/seed"
+          sh .github/release/seed.sh linux-x86_64
+          "$BLOOD_SEED_DIR/blood" --version
+
+      - name: Stage bootstrap workspace
+        working-directory: blood
+        run: sh tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/bootstrap-ws"
+
+      - name: Build generic compiler (stage 1)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/bootstrap-ws"
+          "$RUNNER_TEMP/seed/blood" --db "$RUNNER_TEMP/stage1-db" \
+            build blood.drive.main -o "$RUNNER_TEMP/blood-stage1"
+          "$RUNNER_TEMP/blood-stage1" --version
+
+      - name: Build generic compiler (stage 2, with stage 1)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/bootstrap-ws"
+          BLOOD_STD_STORE=0 "$RUNNER_TEMP/blood-stage1" --db "$RUNNER_TEMP/stage2-db" \
+            build blood.drive.main -o "$RUNNER_TEMP/blood"
+          "$RUNNER_TEMP/blood" --version
+
+      - name: Seal generic std-store
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/bootstrap-ws"
+          mkdir -p "$RUNNER_TEMP/std-store"
+          BLOOD_STD_STORE=0 "$RUNNER_TEMP/blood" build --std-store "$RUNNER_TEMP/std-store"
+          test -s "$RUNNER_TEMP/std-store/sysroot.k2"
+
+      - name: Build bdev (blood-dev)
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/bdev-src"
+          mkdir -p "$src/pkg" "$src/apps"
+          cp -R blood/std "$src/std"
+          cp -R blood/pkg/binfmt "$src/pkg/binfmt"
+          cp -R blood/pkg/tar "$src/pkg/tar"
+          cp -R blood/apps/bdev "$src/apps/bdev"
+          printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$src/workspace.blood"
+          (cd "$src" && BLOOD_STD_STORE=0 BLOOD_CPU=generic "$RUNNER_TEMP/blood" \
+            --db "$RUNNER_TEMP/bdev-db" build --dev bdev.main -o "$RUNNER_TEMP/blood-dev")
+          "$RUNNER_TEMP/blood-dev" --version
+
+      - name: Verify no AVX2/AVX-512 in the generic compiler
+        run: |
+          set -euo pipefail
+          if objdump -d "$RUNNER_TEMP/blood" | grep -qE '\b(v[a-z0-9]+)\b.*%ymm|%zmm'; then
+            echo "::error::generic blood contains AVX instructions"
+            exit 1
+          fi
+          echo "ok: no AVX2/AVX-512 instructions in blood"
+
+      - name: Package artifact
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage"
+          mkdir -p "$stage/std-store"
+          cp "$RUNNER_TEMP/blood" "$stage/blood"
+          cp "$RUNNER_TEMP/blood-dev" "$stage/blood-dev"
+          cp -a "$RUNNER_TEMP/std-store/." "$stage/std-store/"
+          cp blood/LICENSE blood/UNICODE-LICENSE.txt blood/THIRD-PARTY-NOTICES.md "$stage/"
+          {
+            echo "blood_ref=${{ inputs.blood_ref }}"
+            echo "commit=$(git -C blood rev-parse HEAD)"
+            echo "cpu=${{ inputs.cpu }}"
+            "$RUNNER_TEMP/blood" --version
+          } > "$stage/info.txt"
+          chmod 0755 "$stage/blood" "$stage/blood-dev"
+          (cd "$RUNNER_TEMP" && tar -czf "$RUNNER_TEMP/blood-generic.tar.gz" stage)
+          sha256sum "$RUNNER_TEMP/blood-generic.tar.gz" | tee "$RUNNER_TEMP/blood-generic.sha256"
+          ls -lh "$RUNNER_TEMP/blood-generic.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-generic
+          path: |
+            ${{ runner.temp }}/blood-generic.tar.gz
+            ${{ runner.temp }}/blood-generic.sha256
+          retention-days: 30
